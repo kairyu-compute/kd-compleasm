@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kd-compleasm"
+version = "0.1.0rc2"
+authors = [
+    { name = "Neng Huang", email = "neng@ds.dfci.harvard.edu" },
+    { name = "Kairyu Compute contributors" },
+]
+description = "Kairyu-DNA kd-compleasm (SpanielQC): ARM64 & RAM-aware derivative of compleasm v0.2.10 bound to kd-miniprot"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "LICENSE-BUSCO", "THIRD_PARTY_NOTICES.md"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "pandas",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[project.urls]
+"Homepage" = "https://github.com/kairyu-compute/kd-compleasm"
+"Upstream" = "https://github.com/huangnengCSU/compleasm"
+
+[project.scripts]
+kd-compleasm = "kd_compleasm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kd_compleasm*"]
+
+[tool.pytest.ini_options]
+minversion = "6.0"
+testpaths = ["tests"]

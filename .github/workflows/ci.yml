@@ -1,0 +1,98 @@
+name: kd-compleasm Three-Platform Packaging, Coexistence, and Parity CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-and-parity-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            label: macos-arm64
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+          - os: ubuntu-24.04
+            label: linux-x86_64
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install HMMER and build miniprot v0.18
+        shell: bash
+        run: |
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q build-essential zlib1g-dev hmmer
+          else
+            brew list hmmer >/dev/null 2>&1 || brew install hmmer
+          fi
+          git clone --depth 1 --branch v0.18 https://github.com/lh3/miniprot.git /tmp/miniprot-src
+          make -C /tmp/miniprot-src -j4
+          /tmp/miniprot-src/miniprot --version
+          hmmsearch -h | head -n 4
+
+      - name: Build Python 3.12 sdist and wheel
+        run: |
+          uv build --python 3.12 --out-dir dist
+          rm -rf build kd_compleasm.egg-info
+          ls -lh dist
+
+      - name: Verify bundled licenses (Apache-2.0, LICENSE-BUSCO, THIRD_PARTY_NOTICES.md) and zero shadowing
+        run: |
+          python3 -c '
+          import glob, zipfile
+          for whl in sorted(glob.glob("dist/*.whl")):
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+              assert any(n.endswith("licenses/LICENSE") for n in names), f"Missing LICENSE in {whl}"
+              assert any(n.endswith("licenses/LICENSE-BUSCO") for n in names), f"Missing LICENSE-BUSCO in {whl}"
+              assert any(n.endswith("licenses/THIRD_PARTY_NOTICES.md") for n in names), f"Missing THIRD_PARTY_NOTICES.md in {whl}"
+              assert not any(n == "compleasm.py" or n == "_version.py" for n in names), f"Shadowing upstream path in {whl}"
+          print("Wheel verified clean with Apache-2.0 LICENSE, LICENSE-BUSCO, THIRD_PARTY_NOTICES.md, and zero shadowing.")
+          '
+
+      - name: Install kd-compleasm side-by-side with stock compleasm v0.2.10 on Python 3.12
+        shell: bash
+        run: |
+          uv venv --python 3.12 .venv-ci
+          uv pip install --python .venv-ci/bin/python pandas pytest
+          TMP_UP=$(mktemp -d)
+          git archive a275e9f40ef595e6d2c30dabc0ad75d6490ae923 | tar -x -C "${TMP_UP}"
+          uv pip install --python .venv-ci/bin/python --no-deps "${TMP_UP}"
+          rm -rf "${TMP_UP}"
+          uv pip install --python .venv-ci/bin/python --no-deps dist/kd_compleasm-*.whl
+          PATH="/tmp/miniprot-src:$PATH" .venv-ci/bin/kd-compleasm --version
+          PATH="/tmp/miniprot-src:$PATH" .venv-ci/bin/kd-compleasm --doctor --json --memory-budget 2G
+          .venv-ci/bin/compleasm --version
+
+      - name: Run unit tests
+        run: |
+          (cd .. && "${OLDPWD}/.venv-ci/bin/pytest" -v --import-mode=importlib "${OLDPWD}/tests/test_kd_compleasm_unit.py")
+
+      - name: Run differential parity suite against stock compleasm v0.2.10 with real miniprot
+        run: |
+          (cd .. && "${OLDPWD}/.venv-ci/bin/python" "${OLDPWD}/tests/ci_kd_compleasm_parity.py" \
+            --stock-cli "${OLDPWD}/.venv-ci/bin/compleasm" \
+            --kd-cli "${OLDPWD}/.venv-ci/bin/kd-compleasm" \
+            --stock-miniprot /tmp/miniprot-src/miniprot \
+            --kd-miniprot /tmp/miniprot-src/miniprot \
+            --threads 4)

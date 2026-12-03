@@ -14,6 +14,7 @@ import tarfile
 import urllib.request
 from urllib.error import URLError
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Pool
 import shlex
 import shutil
@@ -23,7 +24,28 @@ from enum import Enum
 from collections import defaultdict
 import pandas as pd
 import time
-from _version import __version__
+from kd_compleasm._version import __upstream_version__ as __version__
+from kd_compleasm.budget import (
+    plan_miniprot_budget,
+    resolve_hmmsearch,
+    resolve_miniprot,
+    resolve_sepp,
+)
+
+
+def _split_exec_cmd(cmd):
+    """Split executable command safely while preserving file paths containing spaces."""
+    if os.path.exists(cmd):
+        return [cmd]
+    return shlex.split(cmd)
+
+
+def _safe_tar_extractall(tar, dest, members=None):
+    """Extract tar archives safely with Python 3.12+ filter='data' when available."""
+    kwargs = {"members": members} if members is not None else {}
+    if sys.version_info >= (3, 12):
+        kwargs["filter"] = "data"
+    tar.extractall(dest, **kwargs)
 
 
 ### utils
@@ -111,30 +133,34 @@ class Downloader:
         if os.path.exists(file_version_download_path + ".tmp"):
             sys.exit("file_versions.tsv.tmp exists, another process is downloading, please run again later.")
 
-        # Always fetch the remote hash to detect when file_versions.tsv has been updated.
-        try:
-            urllib.request.urlretrieve(hash_url, hash_download_path)
-        except URLError:
-            if not os.path.exists(file_version_download_path):
-                raise Error("Unable to download necessary file {}".format("file_versions.tsv.hash"))
-
-            print("Warning: cannot reach {}, using cached file_versions.tsv".format(hash_url))
+        # Always fetch the remote hash to detect when file_versions.tsv has been updated,
+        # unless offline mode is explicitly requested and a cached document is present.
+        if os.environ.get("KD_COMPLEASM_OFFLINE") == "1" and os.path.exists(file_version_download_path):
+            pass
         else:
-            with open(hash_download_path, 'r') as fin:
-                expected_file_version_hash = fin.readline().strip().split()[0]
+            try:
+                urllib.request.urlretrieve(hash_url, hash_download_path)
+            except URLError:
+                if not os.path.exists(file_version_download_path):
+                    raise Error("Unable to download necessary file {}".format("file_versions.tsv.hash"))
 
-            local_hash = md5(file_version_download_path) if os.path.exists(file_version_download_path) else None
-            if local_hash != expected_file_version_hash:
-                open(file_version_download_path + ".tmp", 'w').close()
-                download_success = self.download_single_file(file_version_url,
-                                                             file_version_download_path,
-                                                             expected_file_version_hash)
-                if not download_success:
-                    os.remove(file_version_download_path + ".tmp")
-                    raise Error("Unable to download necessary file {}".format("file_versions.tsv"))
-                else:
-                    open(file_version_download_path + ".done", 'w').close()
-                    os.remove(file_version_download_path + ".tmp")
+                print("Warning: cannot reach {}, using cached file_versions.tsv".format(hash_url))
+            else:
+                with open(hash_download_path, 'r') as fin:
+                    expected_file_version_hash = fin.readline().strip().split()[0]
+
+                local_hash = md5(file_version_download_path) if os.path.exists(file_version_download_path) else None
+                if local_hash != expected_file_version_hash:
+                    open(file_version_download_path + ".tmp", 'w').close()
+                    download_success = self.download_single_file(file_version_url,
+                                                                 file_version_download_path,
+                                                                 expected_file_version_hash)
+                    if not download_success:
+                        os.remove(file_version_download_path + ".tmp")
+                        raise Error("Unable to download necessary file {}".format("file_versions.tsv"))
+                    else:
+                        open(file_version_download_path + ".done", 'w').close()
+                        os.remove(file_version_download_path + ".tmp")
 
         lineages_description_dict = {}
         placement_description_dict = {}
@@ -193,12 +219,13 @@ class Downloader:
                     if dataset_cfg_member in tar_names:
                         required_members.append(dataset_cfg_member)
 
-                    tar.extractall(
+                    _safe_tar_extractall(
+                        tar,
                         self.download_dir,
                         members=[tar.getmember(u) for u in required_members],
                     )
                     hmm_members = [member for member in tar_members if ".hmm" in member.name]
-                    tar.extractall(self.download_dir, members=hmm_members)
+                    _safe_tar_extractall(tar, self.download_dir, members=hmm_members)
                 except:
                     os.remove(os.path.join(self.download_dir, lineage) + ".tmp")
                     os.remove(download_path)
@@ -245,7 +272,7 @@ class Downloader:
 
                 if download_success:
                     tar = tarfile.open(download_path)
-                    tar.extractall(self.placement_dir)
+                    _safe_tar_extractall(tar, self.placement_dir)
                     tar.close()
                     print("Placement file extraction path: {}/{}".format(self.placement_dir,
                                                                          download_file_name.replace(".tar.gz", "")))
@@ -275,28 +302,39 @@ def listfiles(folder):
 
 
 class MiniprotRunner:
-    def __init__(self, miniprot_execute_command, outs, nthreads=1):
+    def __init__(self, miniprot_execute_command, outs, nthreads=1, extra_miniprot_args=()):
         if miniprot_execute_command is None:
-            miniprot_execute_command = self.search_miniprot()
+            miniprot_execute_command = resolve_miniprot()
+            if miniprot_execute_command is None:
+                sys.exit("miniprot / kd-miniprot is not found in $PATH or Kairyu dist directories.")
 
         print("miniprot execute command:\n {}".format(miniprot_execute_command))
         self.miniprot_execute_command = miniprot_execute_command
         self.threads = nthreads
         self.outs = outs
+        self.extra_miniprot_args = tuple(extra_miniprot_args or ())
 
     def run_miniprot(self, assembly_filepath, lineage_filepath, alignment_outdir):
         if not os.path.exists(alignment_outdir):
-            os.mkdir(alignment_outdir)
+            os.makedirs(alignment_outdir, exist_ok=True)
         output_filepath = os.path.join(alignment_outdir, "miniprot_output.gff")
 
-        fout = open(output_filepath, "w")
-        miniprot_process = subprocess.Popen(shlex.split(
-            "{} --trans -u -I --outs={} -t {} --gff {} {}".format(self.miniprot_execute_command, self.outs,
-                                                                  self.threads, assembly_filepath, lineage_filepath,
-                                                                  output_filepath)), stdout=fout,
-            bufsize=8388608)
-        exitcode = miniprot_process.wait()
-        fout.close()
+        cmd = [
+            *_split_exec_cmd(self.miniprot_execute_command),
+            *self.extra_miniprot_args,
+            "--trans",
+            "-u",
+            "-I",
+            "--outs={}".format(self.outs),
+            "-t",
+            str(self.threads),
+            "--gff",
+            assembly_filepath,
+            lineage_filepath,
+        ]
+        with open(output_filepath, "w") as fout:
+            miniprot_process = subprocess.Popen(cmd, stdout=fout, bufsize=8388608)
+            exitcode = miniprot_process.wait()
         if exitcode != 0:
             raise Exception("miniprot exited with non-zero exit code: {}".format(exitcode))
         else:
@@ -333,12 +371,19 @@ class AutoLineager:
             shutil.rmtree(sepp_output_folder)
         if os.path.exists(tmp_file_folder):
             shutil.rmtree(tmp_file_folder)
-        sepp_process = "{} --cpu {} --outdir {} -t {} -r {} -a {} -f {} -F 15 -m amino -p {}".format(
-            self.sepp_execute_command, self.threads, sepp_output_folder, tree_nwk_path, tree_metadata_path,
-            supermaxtix_path, marker_genes_filapath, tmp_file_folder)
-        os.system(sepp_process)
-        # sepp = subprocess.Popen(sepp_process)
-        # sepp.wait()
+        sepp_cmd = [
+            *_split_exec_cmd(self.sepp_execute_command),
+            "--cpu", str(self.threads),
+            "--outdir", sepp_output_folder,
+            "-t", tree_nwk_path,
+            "-r", tree_metadata_path,
+            "-a", supermaxtix_path,
+            "-f", marker_genes_filapath,
+            "-F", "15",
+            "-m", "amino",
+            "-p", tmp_file_folder,
+        ]
+        subprocess.run(sepp_cmd, check=False)
         return search_lineage
 
     # Code from https://gitlab.com/ezlab/busco
@@ -492,21 +537,31 @@ class AutoLineager:
 ### hmmsearch ###
 
 def run_hmmsearch(hmmsearch_execute_command, output_file, hmm_profile, protein_seqs):
-    hmmer_process = subprocess.Popen(shlex.split(
-        "{} --domtblout {} --cpu 1 {} -".format(hmmsearch_execute_command, output_file, hmm_profile)),
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    cmd = [
+        *_split_exec_cmd(hmmsearch_execute_command),
+        "--domtblout", output_file,
+        "--cpu", "1",
+        hmm_profile,
+        "-",
+    ]
+    hmmer_process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     output, error = hmmer_process.communicate(input=protein_seqs.encode())
-    output.decode()
+    output.decode(errors="replace")
     exitcode = hmmer_process.returncode
     return exitcode
 
 
 def run_hmmsearch2(hmmsearch_execute_command, output_file, hmm_profile, protein_file):
-    hmmer_process = subprocess.Popen(shlex.split(
-        "{} --domtblout {} --cpu 1 {} {}".format(hmmsearch_execute_command, output_file, hmm_profile, protein_file)),
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    cmd = [
+        *_split_exec_cmd(hmmsearch_execute_command),
+        "--domtblout", output_file,
+        "--cpu", "1",
+        hmm_profile,
+        protein_file,
+    ]
+    hmmer_process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     output, error = hmmer_process.communicate()
-    output.decode()
+    output.decode(errors="replace")
     exitcode = hmmer_process.returncode
     return exitcode
 
@@ -514,7 +569,9 @@ def run_hmmsearch2(hmmsearch_execute_command, output_file, hmm_profile, protein_
 class Hmmersearch:
     def __init__(self, hmmsearch_execute_command, hmm_profiles, threads, output_folder):
         if hmmsearch_execute_command is None:
-            hmmsearch_execute_command = self.search_hmmsearch()
+            hmmsearch_execute_command = resolve_hmmsearch()
+            if hmmsearch_execute_command is None:
+                sys.exit("hmmsearch is not found in $PATH. Please check the installation of hmmer3!")
         print("hmmsearch execute command:\n {}".format(hmmsearch_execute_command))
         self.hmmsearch_execute_command = hmmsearch_execute_command
         self.hmm_profiles = hmm_profiles
@@ -522,9 +579,10 @@ class Hmmersearch:
         self.output_folder = output_folder
 
     def Run(self, translated_proteins):
-        pool = Pool(self.threads)
-        results = []
-        for profile in os.listdir(self.hmm_profiles):
+        tasks = []
+        for profile in sorted(os.listdir(self.hmm_profiles)):
+            if not profile.endswith(".hmm"):
+                continue
             outfile = profile.replace(".hmm", ".out")
             target_specie = profile.replace(".hmm", "")
             protein_seqs = translated_proteins[target_specie]
@@ -532,12 +590,19 @@ class Hmmersearch:
                 continue
             absolute_path_outfile = os.path.join(self.output_folder, outfile)
             absolute_path_profile = os.path.join(self.hmm_profiles, profile)
-            results.append(pool.apply_async(run_hmmsearch, args=(self.hmmsearch_execute_command, absolute_path_outfile,
-                                                                 absolute_path_profile, protein_seqs)))
-        pool.close()
-        pool.join()
-        for res in results:
-            exitcode = res.get()
+            tasks.append((self.hmmsearch_execute_command, absolute_path_outfile, absolute_path_profile, protein_seqs))
+
+        if os.environ.get("KD_COMPLEASM_FORCE_MP") == "1":
+            pool = Pool(self.threads)
+            results = [pool.apply_async(run_hmmsearch, args=t) for t in tasks]
+            pool.close()
+            pool.join()
+            exitcodes = [res.get() for res in results]
+        else:
+            with ThreadPoolExecutor(max_workers=max(1, int(self.threads))) as ex:
+                exitcodes = list(ex.map(lambda t: run_hmmsearch(*t), tasks))
+
+        for exitcode in exitcodes:
             if exitcode != 0:
                 raise Exception("hmmsearch exited with non-zero exit code: {}".format(exitcode))
         done_file = os.path.join(os.path.dirname(self.output_folder), "hmmsearch.done")
@@ -1706,7 +1771,8 @@ class MiniprotAlignmentParser:
 class CompleasmRunner:
     def __init__(self, assembly_path, output_folder, library_path, lineage, odb, autolineage, retrocopy, nthreads, outs,
                  miniprot_execute_command, hmmsearch_execute_command, sepp_execute_command, min_diff,
-                 min_length_percent, min_identity, min_complete, min_rise, specified_contigs):
+                 min_length_percent, min_identity, min_complete, min_rise, specified_contigs,
+                 extra_miniprot_args=()):
         if lineage is None:
             lineage = "eukaryota_{}".format(odb)
         else:
@@ -1727,7 +1793,9 @@ class CompleasmRunner:
         self.nthreads = nthreads
         self.hmmsearch_execute_command = hmmsearch_execute_command
 
-        self.miniprot_runner = MiniprotRunner(miniprot_execute_command, outs, nthreads)
+        self.miniprot_runner = MiniprotRunner(
+            miniprot_execute_command, outs, nthreads, extra_miniprot_args=extra_miniprot_args
+        )
         self.downloader = Downloader(odb=odb, download_dir=library_path)
 
         self.hmm_profiles = os.path.join(self.downloader.download_dir, self.lineage, "hmms")
@@ -1905,21 +1973,27 @@ class ProteinRunner():
         # 1. run hmmsearch
         self.downloader.download_lineage(self.lineage, self.odb)
         hmm_profiles = os.path.join(self.library_path, self.lineage, "hmms")
-        pool = Pool(self.nthreads)
-        results = []
+        tasks = []
         protein_hmmsearch_output_dict = {}  ## key: hmm protein name, value: list of aligned hmm and complete or fragment
-        for profile in os.listdir(hmm_profiles):
+        for profile in sorted(os.listdir(hmm_profiles)):
+            if not profile.endswith(".hmm"):
+                continue
             outfile = profile.replace(".hmm", ".out")
             short_busco_name = profile.replace(".hmm", "").split("at")[0]
             protein_hmmsearch_output_dict[short_busco_name] = []
             absolute_path_outfile = os.path.join(self.hmmsearch_output_folder, outfile)
             absolute_path_profile = os.path.join(hmm_profiles, profile)
-            results.append(pool.apply_async(run_hmmsearch2, args=(self.hmmsearch_execute_command, absolute_path_outfile,
-                                                                  absolute_path_profile, self.protein_path)))
-        pool.close()
-        pool.join()
-        for res in results:
-            exitcode = res.get()
+            tasks.append((self.hmmsearch_execute_command, absolute_path_outfile, absolute_path_profile, self.protein_path))
+        if os.environ.get("KD_COMPLEASM_FORCE_MP") == "1":
+            pool = Pool(self.nthreads)
+            results = [pool.apply_async(run_hmmsearch2, args=t) for t in tasks]
+            pool.close()
+            pool.join()
+            exitcodes = [res.get() for res in results]
+        else:
+            with ThreadPoolExecutor(max_workers=max(1, int(self.nthreads))) as ex:
+                exitcodes = list(ex.map(lambda t: run_hmmsearch2(*t), tasks))
+        for exitcode in exitcodes:
             if exitcode != 0:
                 raise Exception("hmmsearch exited with non-zero exit code: {}".format(exitcode))
         done_file = os.path.join(self.output_folder, "protein_hmmsearch.done")
@@ -2071,7 +2145,7 @@ class CheckDependency():
     def check_hmmsearch(self):
         if self.cmd is None:
             self.cmd = self.search_hmmsearch()
-        ret = subprocess.call(shlex.split("{} -h".format(self.cmd)), stdout=subprocess.DEVNULL,
+        ret = subprocess.call([*_split_exec_cmd(self.cmd), "-h"], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
         if ret != 0:
             raise Exception("Command {} is not executable".format(self.cmd))
@@ -2080,88 +2154,35 @@ class CheckDependency():
     def check_sepp(self):
         if self.cmd is None:
             self.cmd = self.search_sepp()
-        ret = subprocess.call(shlex.split("{} -h".format(self.cmd)), stdout=subprocess.DEVNULL,
+        ret = subprocess.call([*_split_exec_cmd(self.cmd), "-h"], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
         if ret != 0:
             raise Exception("Command {} is not executable".format(self.cmd))
         return self.cmd
 
     def search_miniprot(self):
-        ## Search for miniprot in the path where "compleasm.py" is located
-        print("Searching for miniprot in the path where compleasm.py is located")
-        script_path = os.path.dirname(os.path.realpath(__file__))
-        for fpath in listfiles(script_path):
-            path, file = os.path.split(fpath)
-            if file == "miniprot" and os.path.isfile(fpath):
-                miniprot_execute_command = fpath
-                return miniprot_execute_command
-        ## Search miniprot in the current execution path
-        print("Searching for miniprot in the current execution path")
-        execute_path = os.getcwd()
-        for fpath in listfiles(execute_path):
-            path, file = os.path.split(fpath)
-            if file == "miniprot" and os.path.isfile(fpath):
-                miniprot_execute_command = fpath
-                return miniprot_execute_command
-        ## Search for miniprot in PATH
-        print("Searching for miniprot in $PATH")
-        env_dict = os.environ
-        if "PATH" in env_dict:
-            path_list = env_dict["PATH"].split(":")
-            for path in path_list:
-                for fpath in listfiles(path):
-                    path, file = os.path.split(fpath)
-                    if file == "miniprot" and os.path.isfile(fpath):
-                        miniprot_execute_command = fpath
-                        return miniprot_execute_command
+        found = resolve_miniprot()
+        if found:
+            return found
         sys.exit(
-            "miniprot is not found in the path where compleasm.py is located, the current execution path, or $PATH. \n"
-            "Please check the installation of miniprot!")
+            "kd-miniprot / vizslaprot / miniprot is not found in $PATH or Kairyu dist directories.\n"
+            "Please install kd-miniprot or pass --miniprot_execute_path!"
+        )
 
     def search_hmmsearch(self):
-        ## Search for hmmsearch in the path where "compleasm.py" is located
-        print("Searching for hmmsearch in the path where compleasm.py is located")
-        script_path = os.path.dirname(os.path.realpath(__file__))
-        for fpath in listfiles(script_path):
-            path, file = os.path.split(fpath)
-            if file == "hmmsearch" and os.path.isfile(fpath):
-                hmmsearch_execute_command = fpath
-                return hmmsearch_execute_command
-        ## Search hmmsearch in the current execution path
-        print("Searching for hmmsearch in the current execution path")
-        execute_path = os.getcwd()
-        for fpath in listfiles(execute_path):
-            path, file = os.path.split(fpath)
-            if file == "hmmsearch" and os.path.isfile(fpath):
-                hmmsearch_execute_command = fpath
-                return hmmsearch_execute_command
-        ## Search for hmmsearch in PATH
-        print("Searching for hmmsearch in $PATH")
-        env_dict = os.environ
-        if "PATH" in env_dict:
-            path_list = env_dict["PATH"].split(":")
-            for path in path_list:
-                for fpath in listfiles(path):
-                    path, file = os.path.split(fpath)
-                    if file == "hmmsearch" and os.path.isfile(fpath):
-                        hmmsearch_execute_command = fpath
-                        return hmmsearch_execute_command
+        found = resolve_hmmsearch()
+        if found:
+            return found
         sys.exit(
-            "hmmsearch is not found in the path where compleasm.py is located, the current execution path, or PATH. \n"
-            "Please check the installation of hmmer3!")
+            "hmmsearch is not found in $PATH.\n"
+            "Please check the installation of hmmer3 or pass --hmmsearch_execute_path!"
+        )
 
     def search_sepp(self):
-        print("Searching for run_sepp.py in $PATH")
-        env_dict = os.environ
-        if "PATH" in env_dict:
-            path_list = env_dict["PATH"].split(":")
-            for path in path_list:
-                for fpath in listfiles(path):
-                    path, file = os.path.split(fpath)
-                    if file == "run_sepp.py" and os.path.isfile(fpath):
-                        sepp_execute_command = fpath
-                        return sepp_execute_command
-        sys.exit("run_sepp.py is not found in the $PATH. \n"
+        found = resolve_sepp()
+        if found:
+            return found
+        sys.exit("run_sepp.py is not found in $PATH.\n"
                  "Please check the installation of sepp!")
 
 
@@ -2213,7 +2234,19 @@ def protein_fun(args):
 def miniprot(args):
     ckdm = CheckDependency(args.miniprot_execute_path)
     miniprot_execute_command = ckdm.check_miniprot()
-    mr = MiniprotRunner(miniprot_execute_command, args.outs, args.threads)
+    nthreads = args.threads
+    extra_args = ()
+    if getattr(args, "memory_budget", None):
+        plan = plan_miniprot_budget(
+            args.memory_budget,
+            miniprot_execute_command,
+            args.assembly,
+            nthreads,
+        )
+        print("[kd-compleasm::budget] {}".format(plan.summary), file=sys.stderr)
+        nthreads = plan.recommended_threads
+        extra_args = plan.miniprot_extra_args
+    mr = MiniprotRunner(miniprot_execute_command, args.outs, nthreads, extra_miniprot_args=extra_args)
     if not os.path.exists(os.path.join(args.outdir, "miniprot.done")):
         mr.run_miniprot(args.assembly, args.protein, args.outdir)
     else:
@@ -2256,6 +2289,17 @@ def run(args):
     outs = args.outs
     ckdm = CheckDependency(args.miniprot_execute_path)
     miniprot_execute_command = ckdm.check_miniprot()
+    extra_miniprot_args = ()
+    if getattr(args, "memory_budget", None):
+        plan = plan_miniprot_budget(
+            args.memory_budget,
+            miniprot_execute_command,
+            assembly_path,
+            nthreads,
+        )
+        print("[kd-compleasm::budget] {}".format(plan.summary), file=sys.stderr)
+        nthreads = plan.recommended_threads
+        extra_miniprot_args = plan.miniprot_extra_args
     ckdh = CheckDependency(args.hmmsearch_execute_path)
     hmmsearch_execute_command = ckdh.check_hmmsearch()
     if autolineage:
@@ -2292,7 +2336,8 @@ def run(args):
                          min_identity=min_identity,
                          min_complete=min_complete,
                          min_rise=min_rise,
-                         specified_contigs=specified_contigs)
+                         specified_contigs=specified_contigs,
+                         extra_miniprot_args=extra_miniprot_args)
     mr.Run()
 
 
@@ -2343,7 +2388,9 @@ def main():
     run_miniprot_parser.add_argument("--outs", type=float, default=0.95,
                                      help="output if score at least FLOAT*bestScore [0.95]")
     run_miniprot_parser.add_argument("--miniprot_execute_path", type=str, default=None,
-                                     help="Path to miniprot executable")
+                                     help="Path to miniprot / kd-miniprot executable")
+    run_miniprot_parser.add_argument("--memory-budget", type=str, default=None,
+                                     help="Advisory RAM budget (e.g. 384M, 2G, 4GiB, auto), capped at sensitivity-safe -M 3")
     run_miniprot_parser.set_defaults(func=miniprot)
 
     ### sub-command: analyze
@@ -2409,6 +2456,8 @@ def main():
         help="Deprecated and ignored; completeness is determined using lineage-specific length cutoffs.")
     run_parser.add_argument("--min_rise", type=float, default=0.5,
                             help="Minimum length threshold to make duplicate take precedence over single or fragmented over single/duplicate.")
+    run_parser.add_argument("--memory-budget", type=str, default=None,
+                            help="Advisory RAM budget (e.g. 384M, 2G, 4GiB, auto) forwarded safely to kd-miniprot (capped at -M 3)")
     run_parser.set_defaults(func=run)
 
     if len(sys.argv) == 1:
